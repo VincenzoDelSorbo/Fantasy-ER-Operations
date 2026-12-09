@@ -1,0 +1,405 @@
+================================================================================
+  FANTASY ER OPERATIONS
+  Guida completa passo-passo (fai tu il lavoro)
+================================================================================
+
+Questa guida ti accompagna dalla cartella vuota fino a un gioco funzionante.
+Segui le tappe in ordine. Alla fine di ogni tappa c'è un CHECKPOINT:
+se non lo superi, non passare alla successiva.
+
+Struttura cartelle da usare (già creata):
+
+fantasy_er/
+├── main.py                 ← Entry point + menu CLI
+├── config.py               ← Solo costanti
+├── core/
+│   ├── models.py           ← Classi Paziente e Medico
+│   ├── game_state.py       ← Stato condiviso + lock
+│   └── storage.py          ← JSON thread-safe
+├── workers/
+│   ├── generator.py        ← Thread che genera pazienti
+│   ├── treatment.py        ← Thread di cura + cooldown
+│   └── monitor.py          ← Thread che fa morire i pazienti e controlla sconfitta
+├── data/
+│   ├── pazienti.json
+│   └── risorse_ospedale.json
+└── GUIDA_PASSO_PASSO.txt   ← questo file
+
+
+================================================================================
+TAPPA 0 – Verifica struttura
+================================================================================
+
+Obiettivo: assicurati che le cartelle esistano.
+
+Cosa fare:
+1. Controlla che esistano le cartelle core/, workers/, data/
+2. Crea i file vuoti se non ci sono:
+   - main.py
+   - config.py
+   - core/models.py
+   - core/game_state.py
+   - core/storage.py
+   - workers/generator.py
+   - workers/treatment.py
+   - workers/monitor.py
+
+Checkpoint 0:
+  Scrivi in main.py solo:
+      print("Benvenuto in Fantasy ER Operations!")
+  Esegui: python main.py
+  Deve stampare il messaggio. Se funziona, vai avanti.
+
+
+================================================================================
+TAPPA 1 – config.py (solo numeri)
+================================================================================
+
+Obiettivo: mettere TUTTI i valori di bilanciamento in un unico posto.
+
+Cosa implementare in config.py:
+
+  NUM_MEDICI = 4
+  MAX_SALA_ATTESA = 8
+
+  INTERVALLO_ARRIVO_MIN = 3.0
+  INTERVALLO_ARRIVO_MAX = 8.0
+
+  COOLDOWN_BASE = 5.0
+
+  PUNTI_BASE = 100
+  BONUS_TEMPO_PER_SECONDO = 2
+  PENALITA_MORTE = -50
+
+  PAZIENTI_PER_ACCELERAZIONE = 5
+  RIDUZIONE_INTERVALLO = 0.3
+
+  PATH_PAZIENTI = "data/pazienti.json"
+  PATH_RISORSE = "data/risorse_ospedale.json"
+
+Perché: così puoi cambiare difficoltà modificando SOLO questo file.
+
+Checkpoint 1:
+  Puoi aprire config.py e cambiare i numeri senza toccare altro codice.
+
+
+================================================================================
+TAPPA 2 – core/models.py (i dati)
+================================================================================
+
+Obiettivo: definire le classi Paziente e Medico + la tabella patologie.
+
+Cosa implementare:
+
+1. Usa @dataclass per Paziente e Medico.
+
+2. Paziente deve avere almeno:
+   - id, nome, razza, patologia
+   - tempo_sopravvivenza (float, secondi)
+   - tempo_cura (float, secondi)
+   - specializzazione_richiesta (str)
+   - stato  ("in_attesa" | "in_cura" | "salvato" | "morto")
+   - istante_arrivo (float, time.time())
+
+3. Metodi utili:
+   - to_dict()  → restituisce un dizionario (per JSON)
+   - from_dict(cls, data) → ricostruisce l'oggetto
+   - tempo_residuo() → secondi rimasti prima di morire
+   - gravita() → restituisce "🟢", "🟡" o "🔴" in base alla % di tempo residuo
+
+4. Medico deve avere:
+   - id, nome, specializzazione, stato ("libero" | "occupato" | "esausto")
+   - to_dict() e from_dict()
+
+5. Crea un dizionario PATOLOGIE con 6-8 patologie.
+   Ogni patologia ha:
+     - razze_tipiche (lista)
+     - tempo_sopravvivenza
+     - tempo_cura
+     - specializzazione (Alchimista / Chirurgo Runico / Chierico)
+
+6. Crea liste di nomi fantasy e razze da usare nel generatore.
+
+Checkpoint 2:
+  Crea a mano un Paziente, chiama .to_dict(), poi Paziente.from_dict(...).
+  L'oggetto ricostruito deve essere uguale a quello originale.
+
+
+================================================================================
+TAPPA 3 – core/storage.py (JSON thread-safe)
+================================================================================
+
+Obiettivo: salvare e caricare senza corrompere i file quando più thread scrivono.
+
+Cosa implementare:
+
+1. Un threading.Lock globale (_file_lock)
+
+2. Funzione _scrittura_atomica(percorso, dati):
+   - Scrive su percorso + ".tmp"
+   - Poi fa os.replace(tmp, percorso)
+   (così un crash non lascia file a metà)
+
+3. salva_pazienti(lista_di_Paziente)
+   - Converte ogni paziente in dict
+   - Chiama _scrittura_atomica
+
+4. carica_pazienti() → List[Paziente]
+   - Se il file non esiste → lista vuota
+   - Altrimenti carica e ricostruisce con from_dict
+
+5. salva_risorse(medici, punteggio, salvati, morti)
+6. carica_risorse() → dizionario
+
+Importante: TUTTE le operazioni sui file devono essere dentro:
+    with _file_lock:
+
+Checkpoint 3:
+  Salva una lista di pazienti finti.
+  Chiudi il programma.
+  Ricarica: i dati devono essere identici.
+
+
+================================================================================
+TAPPA 4 – core/game_state.py (stato condiviso)
+================================================================================
+
+Obiettivo: un unico oggetto che contiene tutto lo stato del gioco e lo protegge.
+
+Cosa implementare nella classe GameState:
+
+  Attributi:
+  - lock = threading.RLock()
+  - game_over = threading.Event()
+  - pazienti_attesa, pazienti_in_cura, pazienti_chiusi (liste)
+  - medici (lista)
+  - punteggio, salvati, morti, prossimo_id
+  - motivo_sconfitta (str)
+
+  Metodi:
+  - inizializza_medici() → crea NUM_MEDICI medici con specializzazioni diverse
+  - aggiungi_paziente(paziente) → aggiunge in attesa, se supera MAX_SALA_ATTESA imposta game_over
+  - get_medici_liberi()
+  - get_pazienti_in_attesa() → ordinati per urgenza (tempo residuo crescente)
+  - is_game_over()
+  - dichiara_sconfitta(motivo)
+
+REGOLA D'ORO:
+  Ogni lettura o modifica di liste/punteggio DEVE essere dentro:
+      with self.lock:
+  Non tenere mai il lock durante time.sleep() o input().
+
+Checkpoint 4:
+  Crea due thread che chiamano aggiungi_paziente in parallelo.
+  Alla fine il numero di pazienti deve essere esatto (nessuna race condition).
+
+
+================================================================================
+TAPPA 5 – workers/generator.py (arrivo pazienti)
+================================================================================
+
+Obiettivo: un thread che genera pazienti a intervalli casuali.
+
+Cosa implementare:
+
+Classe GeneratorThread(threading.Thread):
+
+  - daemon = True
+  - in __init__ riceve il GameState
+  - nel run():
+      while not state.is_game_over():
+          - calcola intervallo casuale (usa random.uniform)
+          - puoi accelerare l'intervallo ogni N pazienti
+          - aspetta con state.game_over.wait(timeout=intervallo)
+            (così si interrompe subito se il gioco finisce)
+          - pesca una patologia a caso da PATOLOGIE
+          - crea un Paziente con id progressivo
+          - chiama state.aggiungi_paziente(...)
+          - salva su JSON con storage.salva_pazienti
+
+Checkpoint 5:
+  Lancia SOLO il generatore (senza menu).
+  Ogni pochi secondi deve comparire un nuovo paziente in data/pazienti.json
+  e un messaggio a schermo.
+
+
+================================================================================
+TAPPA 6 – workers/monitor.py (morte pazienti + sconfitta)
+================================================================================
+
+Obiettivo: controllare ogni secondo se qualcuno è morto o se si è persa.
+
+Cosa implementare:
+
+Classe MonitorThread(threading.Thread):
+
+  - ogni 1 secondo (con game_over.wait(timeout=1.0)):
+      1. Per ogni paziente in attesa:
+           se tempo_residuo() <= 0 → stato = "morto",
+           sposta in pazienti_chiusi, aumenta morti, applica PENALITA_MORTE
+      2. Controlla se len(pazienti_attesa) > MAX_SALA_ATTESA → dichiara_sconfitta
+      3. (opzionale) se nessun medico libero e ci sono pazienti 🔴 critici → sconfitta
+
+Checkpoint 6:
+  Lascia un paziente senza cure.
+  Allo scadere del timer deve stampare "💀 Nome è morto..." e aggiornare il punteggio.
+
+
+================================================================================
+TAPPA 7 – workers/treatment.py (cura + cooldown)
+================================================================================
+
+Obiettivo: quando assegni un medico, parte un thread che gestisce tutta la cura.
+
+Cosa implementare:
+
+Classe TreatmentThread(threading.Thread):
+
+  Riceve: state, medico, paziente
+
+  Sequenza nel run():
+    1. Sotto lock:
+         - controlla che il medico sia ancora "libero" (altrimenti esci)
+         - medico.stato = "occupato"
+         - paziente.stato = "in_cura"
+         - sposta paziente da attesa a in_cura
+         - calcola punti = PUNTI_BASE + BONUS * tempo_residuo
+         - se specializzazione combacia → tempo_cura /= 2 e punti *= 2
+
+    2. Aspetta tempo_cura con game_over.wait(timeout=...)
+
+    3. Sotto lock:
+         - paziente.stato = "salvato"
+         - sposta in pazienti_chiusi
+         - aggiorna punteggio e salvati
+         - medico.stato = "esausto"
+
+    4. Aspetta COOLDOWN_BASE
+
+    5. Sotto lock:
+         - medico.stato = "libero"
+
+    6. Salva tutto su JSON
+
+Checkpoint 7:
+  Assegna un medico a un paziente.
+  Devi vedere i passaggi:
+    libero → occupato → (cura) → esausto → (cooldown) → libero
+  e i punti devono aumentare.
+
+
+================================================================================
+TAPPA 8 – Condizioni di fine e punteggio (già quasi fatte)
+================================================================================
+
+Hai già:
+  - punti per paziente salvato
+  - penalità per morte
+  - sconfitta per overflow sala d'attesa
+
+Aggiungi eventualmente:
+  - sconfitta se tutti i medici sono occupati/esausti da troppo tempo
+    mentre ci sono pazienti critici.
+
+Checkpoint 8:
+  Forza un overflow (metti MAX_SALA_ATTESA = 2 e aspetta).
+  Deve comparire la schermata di sconfitta con il punteggio finale.
+
+
+================================================================================
+TAPPA 9 – main.py (menu CLI)
+================================================================================
+
+Obiettivo: interfaccia utente giocabile.
+
+Cosa implementare:
+
+1. Funzione stampa_dashboard(state):
+   - Punteggio, salvati, morti
+   - Lista pazienti in attesa ordinata per urgenza (con 🟢🟡🔴 e secondi rimasti)
+   - Lista medici con stato
+
+2. Funzione menu_assegna(state):
+   - Mostra pazienti in attesa
+   - Chiede ID paziente
+   - Mostra medici liberi (con ⭐ se specializzazione combacia)
+   - Chiede ID medico
+   - Crea e avvia TreatmentThread
+
+3. Nel main():
+   - Crea GameState e chiama inizializza_medici()
+   - Avvia GeneratorThread e MonitorThread
+   - Loop:
+         stampa_dashboard
+         menu:
+           1. Assegna medico
+           2. Aggiorna schermata
+           3. Esci
+   - Alla fine (game_over o uscita) stampa punteggio finale e salva
+
+Nota su input():
+  input() è bloccante. La soluzione semplice è aggiornare solo quando
+  l'utente sceglie "2. Aggiorna". È accettabile per questo progetto.
+
+Checkpoint 9:
+  Una partita intera giocabile dall'inizio alla fine.
+
+
+================================================================================
+TAPPA 10 – Bonus specializzazioni (già preparate)
+================================================================================
+
+Hai già i campi specializzazione.
+
+Cosa verificare:
+  - Se medico.specializzazione == paziente.specializzazione_richiesta
+    → tempo_cura dimezzato e punti raddoppiati
+  - Nel menu di assegnazione mostra "⭐" accanto ai medici adatti
+
+Checkpoint 10:
+  Cura lo stesso tipo di paziente una volta con lo specialista giusto
+  e una volta con uno sbagliato.
+  Confronta tempi e punti.
+
+
+================================================================================
+ORDINE DI LAVORO CONSIGLIATO
+================================================================================
+
+1. Tappa 1-3   → dati e JSON solidi
+2. Tappa 4-5   → il mondo "vive" (generatore)
+3. Tappa 7 + 9 → già giocabile (cura + menu)
+4. Tappa 6 + 8 → diventa un vero gioco (morti + sconfitta)
+5. Tappa 10    → bonus
+
+================================================================================
+ERRORI TIPICI DA EVITARE
+================================================================================
+
+Problema                          Soluzione
+-------------------------------------------------------------------------
+Race condition su liste/JSON      Un solo lock per lo stato + lock per i file
+Thread che non si fermano         daemon=True + Event + wait() al posto di sleep()
+Deadlock                          Mai prendere due lock in ordine diverso
+                                  Mai fare input() dentro un lock
+JSON corrotto                     Scrittura atomica con file .tmp
+Medico assegnato due volte        Ricontrolla stato=="libero" DENTRO il lock
+                                  prima di avviare la cura
+
+================================================================================
+COME TESTARE MENTRE SVILUPPI
+================================================================================
+
+- Dopo ogni tappa esegui solo quella parte.
+- Usa print() generosi: ti dicono cosa sta succedendo.
+- Se un thread si blocca, controlla se hai lasciato un lock preso.
+- Per resettare i dati cancella semplicemente i file in data/.
+
+================================================================================
+BUON LAVORO!
+================================================================================
+
+Segui le tappe una alla volta.
+Quando hai finito una tappa e superato il checkpoint, passa alla successiva.
+Se ti blocchi su una parte specifica, chiedi aiuto solo su quella parte.
+""")
